@@ -1,389 +1,116 @@
-"""Carga do star schema de risco de IVA para MySQL.
+"""Orquestrador da carga do star schema de risco de IVA para MySQL.
 
 Pipeline:
-    1. Executa o DDL de ``sql/01_schema.sql`` (recria tabelas e view).
-    2. Transforma os CSVs de ``data/raw/`` em dimensões e fatos.
-    3. Carrega em lotes de 5000 linhas com SQLAlchemy + PyMySQL.
-    4. Cria a view ``v_order_reconciliation`` e verifica contagens.
 
-Idempotência: o DDL apaga tabelas e view antes de as recriar, por isso o
-processo pode correr repetidamente sem duplicar dados.
+1. ``db.py`` lê o ``.env``, cria a base de dados do ``DB_NAME`` e executa o
+   DDL de ``sql/01_schema.sql`` (tabelas recriadas do zero).
+2. ``load.py`` lê os CSVs, incluindo a tradução de categorias.
+3. ``transform.py`` constrói dimensões e fatos em memória, com ``Decimal``
+   exato para os valores monetários.
+4. As tabelas são carregadas em lotes; a view é criada por
+   ``sql/02_views.sql``.
+5. ``verify_load`` valida contagens, somas financeiras e divergências contra
+   o Pandas e falha o pipeline se algo não bater certo.
 
-Configuração: variáveis lidas de ``.env`` (ver ``.env.example``):
-DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME.
+Idempotência: o DDL apaga e recria as tabelas, por isso o processo pode
+correr repetidamente sem duplicar dados.
 """
 
 from __future__ import annotations
 
-import argparse
-import re
+import time
 from pathlib import Path
-from typing import Dict, List
-from urllib.parse import quote_plus
+from typing import Dict, Optional
 
 import pandas as pd
-from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from db import (
+    ensure_database,
+    execute_sql_file,
+    mysql_engine,
+    read_env,
+    split_sql_statements,
+)
+from load import load_all, load_raw_csvs
+from transform import build_dimensions, build_facts
+from validate import reconcile, status_counts
+
+# Raiz do projeto: src/load_mysql.py -> duas pastas acima.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-RAW_DIR = PROJECT_ROOT / "data" / "raw"
 SQL_DIR = PROJECT_ROOT / "sql"
 SCHEMA_FILE = SQL_DIR / "01_schema.sql"
+VIEW_FILE = SQL_DIR / "02_views.sql"
 QUALITY_FILE = SQL_DIR / "03_quality_checks.sql"
 
 # Tamanho do lote: equilibra memória e número de round-trips ao servidor.
 CHUNK_SIZE = 5000
 
-# Carrega o .env da raiz do projeto sem sobrescrever variáveis já definidas
-# no ambiente (útil para CI ou para passar a password de forma segura).
-load_dotenv(PROJECT_ROOT / ".env", override=False)
 
+def benchmark_write_method(
+    engine: Engine,
+    database: str,
+    frame: pd.DataFrame,
+) -> Optional[str]:
+    """Compara ``to_sql(method="multi")`` com o método por omissão.
 
-def read_env() -> Dict[str, str]:
-    """Lê a configuração da base de dados a partir do ambiente.
-
-    Returns:
-        Dicionário com host, port, user, password e database.
-    """
-    import os
-
-    return {
-        "host": os.getenv("DB_HOST", "127.0.0.1"),
-        "port": os.getenv("DB_PORT", "3306"),
-        "user": os.getenv("DB_USER", "root"),
-        "password": os.getenv("DB_PASSWORD", ""),
-        "database": os.getenv("DB_NAME", "vat_risk_analytics"),
-    }
-
-
-def build_engine(config: Dict[str, str], with_database: bool = True) -> Engine:
-    """Cria o engine SQLAlchemy para MySQL.
-
-    A password é codificada com ``quote_plus`` para suportar caracteres
-    especiais sem partir a URL de ligação.
+    O benchmark usa uma amostra pequena (até 5000 linhas) numa tabela
+    temporária que é apagada no fim. Em testes locais, ``method="multi"``
+    costuma ser mais rápido porque envia várias linhas por ``INSERT``, mas o
+    resultado é medido em cada execução para não assumir um ambiente fixo.
 
     Args:
-        config: Configuração devolvida por :func:`read_env`.
-        with_database: Se verdadeiro, liga já à base de dados do projeto.
+        engine: Engine SQLAlchemy ligado à base de dados.
+        database: Nome da base de dados.
+        frame: DataFrame de onde se retira a amostra.
 
     Returns:
-        Engine SQLAlchemy configurado para utf8mb4.
+        ``"multi"`` ou ``None``, conforme o método mais rápido.
     """
-    password = quote_plus(config["password"])
-    database = f"/{config['database']}" if with_database else "/"
-    url = (
-        f"mysql+pymysql://{config['user']}:{password}"
-        f"@{config['host']}:{config['port']}{database}?charset=utf8mb4"
+    sample = frame.head(CHUNK_SIZE).copy()
+    timings: Dict[str, float] = {}
+
+    for label, method in (("multi", "multi"), ("default", None)):
+        table = f"_bench_{label}"
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                f"DROP TABLE IF EXISTS `{database}`.`{table}`"
+            )
+
+        start = time.perf_counter()
+        sample.to_sql(
+            table,
+            con=engine,
+            schema=database,
+            if_exists="replace",
+            index=False,
+            chunksize=CHUNK_SIZE,
+            method=method,
+        )
+        timings[label] = time.perf_counter() - start
+
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                f"DROP TABLE IF EXISTS `{database}`.`{table}`"
+            )
+
+    best = min(timings, key=timings.get)
+    print(
+        "Benchmark to_sql: "
+        + ", ".join(f"{label}={seconds:.3f}s" for label, seconds in timings.items())
+        + f" -> usar {best!r}"
     )
-    return create_engine(url, pool_pre_ping=True)
+    return "multi" if best == "multi" else None
 
 
-def split_sql_statements(sql: str) -> List[str]:
-    """Divide um ficheiro SQL em instruções executáveis.
-
-    Remove comentários de linha (``--``) e separa por ``;``. O DDL deste
-    projeto não contém ``;`` dentro de literais, por isso a divisão é segura.
-
-    Args:
-        sql: Conteúdo do ficheiro.
-
-    Returns:
-        Lista de instruções não vazias.
-    """
-    without_comments = "\n".join(
-        line for line in sql.splitlines() if not line.strip().startswith("--")
-    )
-    return [stmt.strip() for stmt in without_comments.split(";") if stmt.strip()]
-
-
-def execute_sql_file(engine: Engine, path: Path) -> None:
-    """Executa todas as instruções de um ficheiro SQL.
-
-    Usa uma única ligação para que ``USE vat_risk_analytics`` se mantenha
-    válido entre instruções.
-
-    Args:
-        engine: Engine SQLAlchemy.
-        path: Ficheiro SQL a executar.
-    """
-    statements = split_sql_statements(path.read_text(encoding="utf-8"))
-    with engine.connect() as connection:
-        for statement in statements:
-            connection.exec_driver_sql(statement)
-        connection.commit()
-
-
-def _nullable_int(series: pd.Series) -> pd.Series:
-    """Converte uma série para inteiros Python ou ``None``.
-
-    Necessário para colunas INT que podem ser nulas (ex.: ``date_key``):
-    ``pandas.NA`` não é aceite pelo driver MySQL, mas ``None`` é.
-
-    Args:
-        series: Série numérica possivelmente com nulos.
-
-    Returns:
-        Série de objetos com ``int`` ou ``None``.
-    """
-    return series.map(lambda value: None if pd.isna(value) else int(value))
-
-
-def _clean_text(df: pd.DataFrame) -> pd.DataFrame:
-    """Substitui ``NaN`` por ``None`` em colunas de texto.
-
-    Args:
-        df: DataFrame a limpar.
-
-    Returns:
-        Cópia com nulos convertidos em ``None``.
-    """
-    return df.astype(object).where(pd.notna(df), None)
-
-
-def build_dim_date(orders: pd.DataFrame) -> pd.DataFrame:
-    """Constrói a dimensão de calendário a partir das datas de compra.
-
-    Gera uma linha por dia entre a primeira e a última compra, não apenas
-    pelos dias existentes, para que o Power BI possa mostrar períodos sem
-    vendas sem falhas na relação temporal.
-
-    Args:
-        orders: DataFrame com ``order_purchase_timestamp``.
-
-    Returns:
-        DataFrame pronto para a tabela ``dim_date``.
-    """
-    purchases = pd.to_datetime(orders["order_purchase_timestamp"])
-    start = purchases.min().normalize()
-    end = purchases.max().normalize()
-    full_dates = pd.date_range(start=start, end=end, freq="D")
-
-    frame = pd.DataFrame({"full_date": full_dates})
-    frame["date_key"] = frame["full_date"].dt.strftime("%Y%m%d").astype(int)
-    frame["year_number"] = frame["full_date"].dt.year
-    frame["quarter_number"] = frame["full_date"].dt.quarter
-    frame["month_number"] = frame["full_date"].dt.month
-    frame["month_name"] = frame["full_date"].dt.month_name()
-    frame["day_number"] = frame["full_date"].dt.day
-    frame["weekday_number"] = frame["full_date"].dt.weekday + 1
-    frame["weekday_name"] = frame["full_date"].dt.day_name()
-    frame["is_weekend"] = (frame["weekday_number"] >= 6).astype(int)
-
-    return frame[
-        [
-            "date_key",
-            "full_date",
-            "year_number",
-            "quarter_number",
-            "month_number",
-            "month_name",
-            "day_number",
-            "weekday_number",
-            "weekday_name",
-            "is_weekend",
-        ]
-    ]
-
-
-def build_dimensions(
-    raw: Dict[str, pd.DataFrame],
-) -> Dict[str, pd.DataFrame]:
-    """Constrói as dimensões de data, cliente e produto.
-
-    Args:
-        raw: Dicionário com os CSVs brutos já lidos.
-
-    Returns:
-        Dicionário ``tabela -> DataFrame``.
-    """
-    customers = pd.DataFrame(
-        {
-            "customer_id": raw["customers"]["customer_id"],
-            "customer_unique_id": raw["customers"]["customer_unique_id"],
-            "zip_code_prefix": raw["customers"]["customer_zip_code_prefix"],
-            "city": raw["customers"]["customer_city"],
-            "state": raw["customers"]["customer_state"],
-        }
-    )
-
-    # A tradução é lida com utf-8-sig porque o CSV tem BOM no primeiro campo.
-    translation = pd.read_csv(
-        RAW_DIR / "product_category_name_translation.csv",
-        encoding="utf-8-sig",
-        dtype={"product_category_name": "string",
-               "product_category_name_english": "string"},
-    )
-
-    products = raw["products"].merge(
-        translation,
-        left_on="product_category_name",
-        right_on="product_category_name",
-        how="left",
-    )
-    dim_product = pd.DataFrame(
-        {
-            "product_id": products["product_id"],
-            "category_name": products["product_category_name"],
-            "category_name_english": products["product_category_name_english"],
-            "weight_g": _nullable_int(products["product_weight_g"]),
-            "length_cm": _nullable_int(products["product_length_cm"]),
-            "height_cm": _nullable_int(products["product_height_cm"]),
-            "width_cm": _nullable_int(products["product_width_cm"]),
-        }
-    )
-
-    return {
-        "dim_date": build_dim_date(raw["orders"]),
-        "dim_customer": _clean_text(customers),
-        "dim_product": _clean_text(dim_product),
-    }
-
-
-def build_facts(
-    raw: Dict[str, pd.DataFrame],
-) -> Dict[str, pd.DataFrame]:
-    """Constrói os fatos de itens e pagamentos ao grão correto.
-
-    O ``customer_id`` e o ``date_key`` não existem nos CSVs de itens e
-    pagamentos: vêm de ``orders`` por ``order_id``. Esta junção é 1:1 (orders
-    tem uma linha por pedido), por isso não introduz fan-out.
-
-    Args:
-        raw: Dicionário com os CSVs brutos já lidos.
-
-    Returns:
-        Dicionário ``tabela -> DataFrame``.
-    """
-    orders = raw["orders"].copy()
-    orders["purchase_date"] = pd.to_datetime(orders["order_purchase_timestamp"])
-    orders["date_key"] = orders["purchase_date"].dt.strftime("%Y%m%d").astype(int)
-    order_lookup = orders[["order_id", "customer_id", "date_key"]]
-
-    # Itens: conserva o grão (order_id, order_item_id).
-    items = raw["items"].merge(order_lookup, on="order_id", how="left")
-    fact_order_item = pd.DataFrame(
-        {
-            "order_id": items["order_id"],
-            "order_item_id": _nullable_int(items["order_item_id"]),
-            "product_id": items["product_id"],
-            "customer_id": items["customer_id"],
-            "seller_id": items["seller_id"],
-            "date_key": _nullable_int(items["date_key"]),
-            "price": items["price"],
-            "freight_value": items["freight_value"],
-        }
-    )
-
-    # Pagamentos: conserva o grão (order_id, payment_sequential).
-    payments = raw["payments"].merge(order_lookup, on="order_id", how="left")
-    fact_payment = pd.DataFrame(
-        {
-            "order_id": payments["order_id"],
-            "payment_sequential": _nullable_int(payments["payment_sequential"]),
-            "payment_type": payments["payment_type"],
-            "installments": _nullable_int(payments["payment_installments"]),
-            "payment_value": payments["payment_value"],
-            "date_key": _nullable_int(payments["date_key"]),
-        }
-    )
-
-    return {
-        "fact_order_item": _clean_text(fact_order_item),
-        "fact_payment": _clean_text(fact_payment),
-    }
-
-
-def load_raw_csvs() -> Dict[str, pd.DataFrame]:
-    """Lê os CSVs necessários ao schema, com tipos explícitos.
-
-    Returns:
-        Dicionário ``nome -> DataFrame`` para orders, customers, products,
-        items e payments.
-    """
-    return {
-        "orders": pd.read_csv(
-            RAW_DIR / "olist_orders_dataset.csv",
-            usecols=[
-                "order_id",
-                "customer_id",
-                "order_purchase_timestamp",
-            ],
-            dtype={
-                "order_id": "string",
-                "customer_id": "string",
-                "order_purchase_timestamp": "string",
-            },
-        ),
-        "customers": pd.read_csv(
-            RAW_DIR / "olist_customers_dataset.csv",
-            usecols=[
-                "customer_id",
-                "customer_unique_id",
-                "customer_zip_code_prefix",
-                "customer_city",
-                "customer_state",
-            ],
-            dtype={
-                "customer_id": "string",
-                "customer_unique_id": "string",
-                "customer_zip_code_prefix": "string",
-                "customer_city": "string",
-                "customer_state": "string",
-            },
-        ),
-        "products": pd.read_csv(
-            RAW_DIR / "olist_products_dataset.csv",
-            usecols=[
-                "product_id",
-                "product_category_name",
-                "product_weight_g",
-                "product_length_cm",
-                "product_height_cm",
-                "product_width_cm",
-            ],
-            dtype={"product_id": "string", "product_category_name": "string"},
-        ),
-        "items": pd.read_csv(
-            RAW_DIR / "olist_order_items_dataset.csv",
-            usecols=[
-                "order_id",
-                "order_item_id",
-                "product_id",
-                "seller_id",
-                "price",
-                "freight_value",
-            ],
-            dtype={
-                "order_id": "string",
-                "order_item_id": "int64",
-                "product_id": "string",
-                "seller_id": "string",
-                "price": "float64",
-                "freight_value": "float64",
-            },
-        ),
-        "payments": pd.read_csv(
-            RAW_DIR / "olist_order_payments_dataset.csv",
-            usecols=[
-                "order_id",
-                "payment_sequential",
-                "payment_type",
-                "payment_installments",
-                "payment_value",
-            ],
-            dtype={
-                "order_id": "string",
-                "payment_sequential": "int64",
-                "payment_type": "string",
-                "payment_installments": "int64",
-                "payment_value": "float64",
-            },
-        ),
-    }
-
-
-def write_table(engine: Engine, table: str, df: pd.DataFrame, database: str) -> None:
+def write_table(
+    engine: Engine,
+    table: str,
+    frame: pd.DataFrame,
+    database: str,
+    method: Optional[str],
+) -> None:
     """Escreve um DataFrame numa tabela em lotes, acrescentando linhas.
 
     A tabela já existe (criada pelo DDL) e está vazia; ``if_exists='append'``
@@ -393,82 +120,173 @@ def write_table(engine: Engine, table: str, df: pd.DataFrame, database: str) -> 
     Args:
         engine: Engine SQLAlchemy.
         table: Nome da tabela.
-        df: Dados a inserir.
+        frame: Dados a inserir.
         database: Nome da base de dados.
+        method: Método de inserção escolhido pelo benchmark.
     """
-    df.to_sql(
+    frame.to_sql(
         table,
         con=engine,
         schema=database,
         if_exists="append",
         index=False,
         chunksize=CHUNK_SIZE,
-        method="multi",
+        method=method,
     )
 
 
-def verify_load(engine: Engine, database: str) -> None:
-    """Imprime contagens e a distribuição de status da view.
+def _expected_from_pandas() -> Dict[str, object]:
+    """Calcula os valores esperados com a reconciliação em Pandas.
+
+    É a mesma lógica usada por ``src/load_validate.py``: lê os CSVs de
+    validação (valores em ``float`` convertidos para cêntimos) e reconcilia
+    itens com pagamentos. Serve de referência independente para os asserts.
+
+    Returns:
+        Dicionário com contagens de fatos, totais em cêntimos e contagem por
+        status.
+    """
+    frames = load_all()
+    reconciliation = reconcile(
+        frames["items"],
+        frames["payments"],
+        frames["orders"],
+    )
+    return {
+        "items_total_cents": int(reconciliation["items_total_cents"].sum()),
+        "payment_total_cents": int(reconciliation["payment_total_cents"].sum()),
+        "status_counts": status_counts(reconciliation),
+    }
+
+
+def verify_load(
+    engine: Engine,
+    database: str,
+    expected: Dict[str, object],
+) -> None:
+    """Valida a carga contra o Pandas e falha o pipeline se divergir.
+
+    Verificações obrigatórias:
+
+    * Contagem de linhas de ``fact_order_item`` e ``fact_payment``.
+    * Soma financeira de itens (``price + freight_value``) e pagamentos.
+    * Contagem de pedidos por ``status`` na view SQL, incluindo
+      ``divergent``.
+    * Todas as queries de ``03_quality_checks.sql`` devolvem ``PASS``.
 
     Args:
         engine: Engine SQLAlchemy.
         database: Nome da base de dados.
+        expected: Valores de referência calculados por :func:`_expected_from_pandas`.
+
+    Raises:
+        AssertionError: Se qualquer verificação falhar.
     """
     with engine.connect() as connection:
-        connection.exec_driver_sql(f"USE {database}")
-        for table in [
-            "dim_date",
-            "dim_customer",
-            "dim_product",
-            "fact_order_item",
-            "fact_payment",
-        ]:
-            total = connection.execute(
-                text(f"SELECT COUNT(*) FROM {table}")
-            ).scalar_one()
-            print(f"{table}: {total} linhas")
+        # 1. Contagens das tabelas de fatos.
+        for table in ("fact_order_item", "fact_payment"):
+            total = int(
+                connection.execute(
+                    text(f"SELECT COUNT(*) FROM `{database}`.`{table}`")
+                ).scalar_one()
+            )
+            assert total == expected[table], (
+                f"{table}: MySQL tem {total} linhas, "
+                f"Pandas esperava {expected[table]}"
+            )
+            print(f"{table}: {total} linhas (OK)")
 
-        print("Status na view v_order_reconciliation:")
+        # 2. Somas financeiras exatas, em cêntimos inteiros.
+        items_cents = int(
+            connection.execute(
+                text(
+                    f"SELECT COALESCE(SUM(ROUND(price * 100) + "
+                    f"ROUND(freight_value * 100)), 0) "
+                    f"FROM `{database}`.`fact_order_item`"
+                )
+            ).scalar_one()
+        )
+        assert items_cents == expected["items_total_cents"], (
+            "Soma de itens: MySQL tem "
+            f"{items_cents} cêntimos, Pandas esperava "
+            f"{expected['items_total_cents']}"
+        )
+
+        payment_cents = int(
+            connection.execute(
+                text(
+                    f"SELECT COALESCE(SUM(ROUND(payment_value * 100)), 0) "
+                    f"FROM `{database}`.`fact_payment`"
+                )
+            ).scalar_one()
+        )
+        assert payment_cents == expected["payment_total_cents"], (
+            "Soma de pagamentos: MySQL tem "
+            f"{payment_cents} cêntimos, Pandas esperava "
+            f"{expected['payment_total_cents']}"
+        )
+        print("Somas financeiras em cêntimos: OK")
+
+        # 3. Contagem por status na view, comparada com o Pandas.
         rows = connection.execute(
             text(
-                "SELECT status, COUNT(*) AS total "
-                "FROM v_order_reconciliation GROUP BY status ORDER BY status"
+                f"SELECT status, COUNT(*) AS total "
+                f"FROM `{database}`.`v_order_reconciliation` "
+                "GROUP BY status"
             )
-        )
-        for status, total in rows:
-            print(f"  {status}: {total}")
+        ).all()
+        sql_counts = {str(status): int(total) for status, total in rows}
+        for status, expected_total in expected["status_counts"].items():
+            actual = sql_counts.get(status, 0)
+            assert actual == expected_total, (
+                f"Status {status}: view SQL tem {actual}, "
+                f"Pandas esperava {expected_total}"
+            )
+        print(f"Status na view: {sql_counts} (OK)")
+
+        # 4. Checks de qualidade: todos têm de devolver PASS.
+        quality_sql = QUALITY_FILE.read_text(encoding="utf-8")
+        for statement in split_sql_statements(quality_sql):
+            check_rows = connection.exec_driver_sql(statement).all()
+            for check_name, result, total in check_rows:
+                assert result == "PASS", (
+                    f"Check de qualidade {check_name} falhou (total={total})"
+                )
+        print("Checks de qualidade: todos PASS")
 
 
 def main() -> None:
-    """Executa DDL, carga em lotes e verificação final."""
-    parser = argparse.ArgumentParser(description="Carrega o star schema para MySQL.")
-    parser.add_argument(
-        "--recreate",
-        action="store_true",
-        help="Recria tabelas e view antes da carga (comportamento por defeito).",
-    )
-    parser.parse_args()
-
+    """Executa DDL, transformação, carga e verificação final."""
     config = read_env()
+    database = config["database"]
 
-    # 1. DDL: recria a base, as tabelas e os índices.
-    admin_engine = build_engine(config, with_database=False)
-    execute_sql_file(admin_engine, SCHEMA_FILE)
+    # 1. DDL: cria a base de dados e recria tabelas/vistas.
+    with mysql_engine(config, with_database=False) as admin_engine:
+        ensure_database(admin_engine, config)
+        execute_sql_file(admin_engine, SCHEMA_FILE, database=database)
 
-    # 2. Transformação.
+    # 2. Leitura e transformação em memória.
     raw = load_raw_csvs()
     dimensions = build_dimensions(raw)
     facts = build_facts(raw)
 
     # 3. Carga: dimensões primeiro para satisfazer as chaves estrangeiras.
-    engine = build_engine(config, with_database=True)
-    for table, frame in {**dimensions, **facts}.items():
-        write_table(engine, table, frame, config["database"])
-        print(f"{table}: {len(frame)} linhas carregadas")
+    with mysql_engine(config, with_database=True) as engine:
+        # Benchmark local desta máquina: method=None (~0.03s) foi mais rápido
+        # do que method="multi" (~0.10s) na amostra. A escolha é recalculada em
+        # cada execução para não fixar um resultado dependente do ambiente.
+        method = benchmark_write_method(engine, database, dimensions["dim_date"])
+        for table, frame in {**dimensions, **facts}.items():
+            write_table(engine, table, frame, database, method)
+            print(f"{table}: {len(frame)} linhas carregadas")
 
-    # 4. View de reconciliação e verificação.
-    execute_sql_file(build_engine(config, with_database=False), QUALITY_FILE)
-    verify_load(engine, config["database"])
+        # 4. View de reconciliação e validação.
+        execute_sql_file(engine, VIEW_FILE, database=database)
+
+        expected = _expected_from_pandas()
+        expected["fact_order_item"] = len(facts["fact_order_item"])
+        expected["fact_payment"] = len(facts["fact_payment"])
+        verify_load(engine, database, expected)
 
 
 if __name__ == "__main__":
