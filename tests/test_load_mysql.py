@@ -106,3 +106,14 @@ SELECT 1;
     assert statements[1].startswith("SELECT 'PASS'")
     assert statements[2].startswith("SELECT 1")
     assert all(not statement.startswith("--") for statement in statements)
+
+
+def test_split_sql_statements_keeps_semicolon_inside_literal() -> None:
+    """Um ``;`` dentro de um literal não pode separar instruções."""
+    sql = "CREATE TABLE a (id INT COMMENT 'texto; com ponto e vírgula');\nSELECT 1;"
+
+    statements = split_sql_statements(sql)
+
+    assert len(statements) == 2
+    assert statements[0].endswith("ponto e vírgula')")
+    assert statements[1] == "SELECT 1"

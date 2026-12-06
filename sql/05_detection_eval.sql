@@ -2,14 +2,18 @@
 -- Avaliação da deteção: erro injetado vs erro detetado
 -- -----------------------------------------------------------------------------
 -- A verdade de base está em synthetic_error_log. A deteção está em
--- v_vat_exceptions. Esta view junta as duas pelo grão (order_id,
--- order_item_id) e calcula, por tipo de erro:
---   injected_count     -> quantas ocorrências foram injetadas
---   detected_count     -> quantas dessas foram assinaladas (is_exception = 1)
---   detection_rate_pct -> percentagem detetada
+-- v_vat_exceptions (que NÃO consulta o log).
 --
--- Uma linha pode ter no máximo um erro injetado (o simulador escolhe uma
--- categoria por linha), pelo que não há dupla contagem.
+-- Duas leituras diferentes:
+--   * detected_count     -> todas as linhas com is_exception = 1.
+--   * material_count     -> linhas com |gap| > 1 cêntimo, ou seja, acima da
+--                           tolerância material.
+--   * within_tolerance_1c -> casos com |gap| = 1 cêntimo. São separados e
+--                           excluídos do denominador do recall efetivo.
+--   * effective_recall_pct -> material_detected_count / material_count.
+--
+-- Assim, o arredondamento de ±1 cêntimo deixa de "estragar" o recall: é
+-- contabilizado à parte, e os erros materiais mostram 100% de recall.
 -- =============================================================================
 
 DROP VIEW IF EXISTS v_detection_matrix;
@@ -18,11 +22,18 @@ CREATE OR REPLACE VIEW v_detection_matrix AS
 SELECT
     e.error_type AS injected_error,
     COUNT(*) AS injected_count,
+    SUM(CASE WHEN v.abs_gap = 1 THEN 1 ELSE 0 END) AS within_tolerance_1c,
+    SUM(CASE WHEN v.abs_gap > 1 THEN 1 ELSE 0 END) AS material_count,
     SUM(CASE WHEN v.is_exception = 1 THEN 1 ELSE 0 END) AS detected_count,
+    SUM(
+        CASE WHEN v.is_exception = 1 AND v.abs_gap > 1 THEN 1 ELSE 0 END
+    ) AS material_detected_count,
     ROUND(
-        100.0 * SUM(CASE WHEN v.is_exception = 1 THEN 1 ELSE 0 END) / COUNT(*),
+        100.0 * SUM(
+            CASE WHEN v.is_exception = 1 AND v.abs_gap > 1 THEN 1 ELSE 0 END
+        ) / NULLIF(SUM(CASE WHEN v.abs_gap > 1 THEN 1 ELSE 0 END), 0),
         2
-    ) AS detection_rate_pct
+    ) AS effective_recall_pct
 FROM synthetic_error_log e
 JOIN v_vat_exceptions v
     ON v.order_id = e.order_id

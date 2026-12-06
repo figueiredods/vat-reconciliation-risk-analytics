@@ -92,7 +92,7 @@ docs/img/                 capturas do dashboard
 | `dim_country` | Dimensão sintética | Um país | `country_code` |
 | `dim_vat_rate` | Dimensão sintética | Uma taxa por país/grupo | `country_code + category_group` |
 | `fact_vat` | Fato sintético | Uma linha de item | `order_id + order_item_id` |
-| `synthetic_error_log` | Registo sintético | Uma ocorrência de erro | `error_id` |
+| `synthetic_error_log` | Registo sintético (auditoria) | Uma ocorrência de erro | `error_id` |
 | `v_order_reconciliation` | View | Um pedido | `order_id` |
 | `v_vat_exceptions` | View | Uma linha de item | `order_id + order_item_id` |
 | `v_detection_matrix` | View | Um tipo de erro | `injected_error` |
@@ -100,6 +100,15 @@ docs/img/                 capturas do dashboard
 
 As views de reconciliação e de IVA agregam os factos em CTEs separadas antes do
 `JOIN`, evitando fan-out quando um pedido tem vários itens e vários pagamentos.
+
+**Separação observável vs. verdade de base.** `fact_vat` guarda apenas o que
+seria visível numa declaração: `order_id`, `order_item_id`, `gross_cents`,
+`declared_country_code`, `declared_vat_cents` e `is_synthetic`. O país
+verdadeiro (`true_country_code`) e o IVA esperado (`expected_vat_cents`) ficam
+exclusivamente em `synthetic_error_log`, para auditoria. A view
+`v_vat_exceptions` **não** consulta esse log: deriva o país de referência de
+`dim_customer.country_code` e recalcula o IVA com `dim_vat_rate`, o que evita
+um detetor circular.
 
 ## 6. Pressupostos de IVA
 
@@ -115,20 +124,34 @@ Fonte: https://ec.europa.eu/taxation_customs/tedb/
 Cálculo:
 
 ```text
-gross = price + freight_value          # valor bruto com IVA incluído
-r     = taxa / 100
-vat   = round(gross * r / (1 + r), 2)  # em cêntimos inteiros
+gross = price + freight_value               # valor bruto com IVA incluído
+r     = taxa / 100                          # taxa decimal, ex.: 0,23
+vat   = round(gross * r / (1 + r), 2)       # IVA embutido, em cêntimos inteiros
 net   = gross - vat
 ```
 
-Simplificações:
+A view de deteção recalcula o IVA de forma independente a partir de
+`dim_customer.country_code` e de `dim_vat_rate`, e compara o resultado com
+`declared_vat_cents`. Diferenças superiores a 1 cêntimo são exceção.
+
+Simplificações e pressupostos fiscais:
 
 - O frete é tratado como parte do valor bruto tributável, à mesma taxa dos bens.
   Não há tratamento separado de transporte, isenções ou taxas distintas.
 - Os produtos das categorias de livros usam a taxa reduzida; os restantes usam
   a taxa geral.
-- As taxas são estáticas (`valid_from = 2024-01-01`); não há histórico de
-  alterações legislativas.
+- **Moeda:** os valores de `gross_cents` derivam de BRL (dataset Olist) e são
+  tratados diretamente como unidades monetárias sintéticas, **sem conversão
+  cambial**. Os montantes apresentados representam euros apenas por convenção
+  da simulação.
+- **Regime OSS:** aplicar a taxa do país de destino desde o 1.º euro pressupõe
+  adesão ao regime *One-Stop Shop* (OSS). O limiar comunitário de
+  10 000 €/ano em vendas à distância **não** é modelado.
+- **Temporalidade das taxas:** as taxas usadas estão vigentes em 2026 e são
+  aplicadas retroativamente a pedidos históricos de 2016–2018. Não existe
+  tabela histórica (SCD Type 2) em `dim_vat_rate`; `valid_from` documenta
+  apenas a data de referência da taxa.
+- As taxas são estáticas; não há histórico de alterações legislativas por país.
 
 ## 7. Resultados reais vs. sintéticos
 
@@ -149,26 +172,33 @@ Simplificações:
 | Resultado | Valor |
 |---|---:|
 | Linhas de item simuladas | 112 650 |
-| Erros de IVA injetados | **8 465** |
-| Exceções detetadas | 6 819 |
-| Taxa global de deteção | 80,55% |
-| Valor em risco (soma de `abs_gap`) | 53 737,09 € |
-| Falsos positivos | 0 / 104 185 |
+| Erros de IVA injetados | **8 516** |
+| Exceções detetadas (materiais, > 1 cêntimo) | 6 763 |
+| Recall efetivo acima da tolerância | **100,00%** |
+| Casos de arredondamento dentro de 1 cêntimo (separados) | 1 753 |
+| Valor em risco (soma de `abs_gap`) | 48 366,00 € |
+| Falsos positivos | 0 / 104 134 |
 
-Matriz de deteção por tipo de erro:
+Matriz de deteção por tipo de erro (tolerância de 1 cêntimo separada):
 
-| Erro injetado | Injetados | Detetados | Taxa |
-|---|---:|---:|---:|
-| `duplicate_declaration` | 578 | 578 | 100,00% |
-| `rounding` | 3 306 | 1 660 | 50,21% |
-| `vat_omitted` | 1 183 | 1 183 | 100,00% |
-| `wrong_country_rate` | 2 271 | 2 271 | 100,00% |
-| `wrong_destination` | 1 127 | 1 127 | 100,00% |
-| **Total** | **8 465** | **6 819** | **80,55%** |
+| Erro injetado | Injetados | Dentro de 1 cêntimo | Materiais | Detetados (materiais) | Recall efetivo |
+|---|---:|---:|---:|---:|---:|
+| `duplicate_declaration` | 536 | 0 | 536 | 536 | 100,00% |
+| `rounding` | 3 456 | 1 753 | 1 703 | 1 703 | 100,00% |
+| `vat_omitted` | 1 134 | 0 | 1 134 | 1 134 | 100,00% |
+| `wrong_country_rate` | 2 247 | 0 | 2 247 | 2 247 | 100,00% |
+| `wrong_destination` | 1 143 | 0 | 1 143 | 1 143 | 100,00% |
+| **Total** | **8 516** | **1 753** | **6 763** | **6 763** | **100,00%** |
 
-O erro de arredondamento é detetado em cerca de metade dos casos porque os
-desvios de ±1 cêntimo ficam dentro da tolerância de 1 cêntimo; os de ±2 cêntimos
-são assinalados.
+Os erros de `rounding` de ±1 cêntimo são contabilizados à parte
+(`within_tolerance_1c`) e excluídos do denominador do recall, porque a
+tolerância de 1 cêntimo os absorve por desenho. Todos os erros materiais
+(desvio acima de 1 cêntimo) são detetados.
+
+Tipos de exceção na view: `value_mismatch` (4 486), `vat_omitted` (1 134) e
+`wrong_destination` (1 143). Os erros de `wrong_country_rate` aparecem como
+`value_mismatch`, porque o país declarado é o correto mas a taxa aplicada não;
+a view não usa o log de erros para os classificar.
 
 ## 8. Dashboard Power BI
 
@@ -235,13 +265,13 @@ DB_PASSWORD='...' make all
 
 ## 10. Testes automatizados
 
-`pytest` corre **17 testes**:
+`pytest` corre **18 testes**:
 
 | Ficheiro | Testes | Cobertura |
 |---|---:|---|
 | `tests/test_reconciliation.py` | 11 | tolerância em cêntimos, status, ausências, múltiplos pagamentos, subpagamento, Top 10, nulos, duplicados e órfãos |
-| `tests/test_load_mysql.py` | 2 | preservação de linhas no merge m:1, `Decimal` exato e `split_sql_statements` |
-| `tests/test_synthetic_vat.py` | 4 | determinismo da seed 42, taxas de erro ±0,5 pp, matemática exata e preservação de linhas |
+| `tests/test_load_mysql.py` | 3 | preservação de linhas no merge m:1, `Decimal` exato e `split_sql_statements` (incluindo `;` dentro de literais) |
+| `tests/test_synthetic_vat.py` | 4 | determinismo da seed 42, taxas de erro ±0,5 pp, matemática exata e preservação de linhas sem colunas da verdade de base |
 
 Exemplo de verificação matemática: `123,00 €` a `23%` produz `23,00 €` de IVA e
 `100,00 €` líquidos.
@@ -250,14 +280,19 @@ Exemplo de verificação matemática: `123,00 €` a `23%` produz `23,00 €` de
 
 - **Não constitui aconselhamento fiscal.** É um exercício técnico com dados
   sintéticos.
-- Não modela **B2B**, *reverse charge*, **OSS**, limiares de vendas à distância,
-  isenções ou regimes especiais.
+- Não modela **B2B**, *reverse charge*, isenções ou regimes especiais.
+- Não modela o limiar comunitário OSS de 10 000 €/ano: a taxa do país de
+  destino é aplicada desde o 1.º euro, o que pressupõe adesão ao OSS.
+- **Moeda:** `gross_cents` deriva de BRL e é tratado como unidade monetária
+  sintética, sem conversão cambial.
 - A base original é **brasileira**; países, endereços e taxas da UE são uma
   adaptação sintética.
+- **Temporalidade:** taxas vigentes em 2026 aplicadas a pedidos de 2016–2018;
+  não há histórico de taxas (SCD Type 2) em `dim_vat_rate`.
 - O frete é simplificado como parte do valor bruto tributável à mesma taxa.
-- As taxas são estáticas e não refletem alterações históricas.
-- A tolerância de 1 cêntimo absorve arredondamentos legítimos, mas também
-  reduz a deteção de erros de ±1 cêntimo.
+- A tolerância de 1 cêntimo absorve arredondamentos legítimos; os casos
+  dentro dessa tolerância são reportados à parte na matriz de avaliação e
+  excluídos do recall efetivo.
 - As capturas do Power BI são placeholders até serem adicionadas a `docs/img/`.
 
 ## 12. Competências demonstradas por vaga

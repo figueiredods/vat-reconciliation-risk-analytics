@@ -16,7 +16,9 @@ import numpy as np
 import pandas as pd
 
 from synthetic_vat import (
+    COUNTRIES,
     ERROR_RATE_TARGETS,
+    assign_customer_countries,
     load_vat_rates,
     simulate_vat,
     vat_cents,
@@ -30,6 +32,10 @@ def make_items(n: int) -> pd.DataFrame:
             "order_id": pd.Series([f"o{i:06d}" for i in range(n)], dtype="string"),
             "order_item_id": pd.Series(np.ones(n, dtype="int64")),
             "gross_cents": pd.Series(np.arange(n, dtype="int64") + 100),
+            "reference_country_code": pd.Series(
+                [COUNTRIES[i % len(COUNTRIES)] for i in range(n)],
+                dtype="string",
+            ),
             "category_name": pd.Series(
                 ["livros_interesse_geral"] * n, dtype="string"
             ),
@@ -41,9 +47,17 @@ def make_items(n: int) -> pd.DataFrame:
 
 
 def test_seed_42_is_deterministic() -> None:
-    """Duas execuções com a mesma seed têm de produzir exatamente o mesmo output."""
+    """A mesma seed tem de produzir o mesmo país por cliente e o mesmo output."""
     rates = load_vat_rates()
     items = make_items(500)
+
+    customers_a = assign_customer_countries(
+        [f"c{i}" for i in range(100)], seed=42
+    )
+    customers_b = assign_customer_countries(
+        [f"c{i}" for i in range(100)], seed=42
+    )
+    pd.testing.assert_frame_equal(customers_a, customers_b)
 
     facts_a, errors_a = simulate_vat(items, rates, seed=42)
     facts_b, errors_b = simulate_vat(items, rates, seed=42)
@@ -80,11 +94,23 @@ def test_exact_vat_math_123_at_23_percent() -> None:
 
 
 def test_fact_rows_are_preserved() -> None:
-    """A tabela de IVA mantém exatamente uma linha por linha de item."""
+    """A tabela de IVA mantém uma linha por item e só colunas observáveis."""
     rates = load_vat_rates()
     items = make_items(2_000)
 
-    facts, _ = simulate_vat(items, rates, seed=42)
+    facts, errors = simulate_vat(items, rates, seed=42)
 
     assert len(facts) == len(items)
     assert facts[["order_id", "order_item_id"]].duplicated().sum() == 0
+    assert set(facts.columns) == {
+        "order_id",
+        "order_item_id",
+        "gross_cents",
+        "declared_country_code",
+        "declared_vat_cents",
+        "is_synthetic",
+    }
+    # A verdade de base fica no log, não na tabela observável.
+    assert "expected_vat_cents" not in facts.columns
+    assert "injected_error" not in facts.columns
+    assert {"true_country_code", "expected_vat_cents"}.issubset(errors.columns)

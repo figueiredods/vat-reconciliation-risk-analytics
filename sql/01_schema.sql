@@ -19,11 +19,23 @@
 -- permitir correr do zero com um único comando.
 -- =============================================================================
 
--- A view depende das tabelas, por isso é removida primeiro.
+-- As views de IVA dependem de fact_order_item e das tabelas de IVA. Têm de ser
+-- removidas antes de qualquer DROP TABLE para evitar o erro MySQL 3730
+-- (foreign key/objeto dependente) ao reexecutar a carga.
+DROP VIEW IF EXISTS v_detection_matrix;
+DROP VIEW IF EXISTS v_false_positive_rate;
+DROP VIEW IF EXISTS v_vat_exceptions;
 DROP VIEW IF EXISTS v_order_reconciliation;
 
--- Ordem de remoção respeita as chaves estrangeiras (fatos antes das dimensões,
--- e dim_order antes de dim_date).
+-- Ordem de remoção respeita as chaves estrangeiras:
+--   1. registo de erros (depende de fact_vat)
+--   2. fact_vat (depende de fact_order_item e dim_country)
+--   3. factos de pedidos
+--   4. dimensões
+-- Sem os dois primeiros DROPs, o MariaDB/MySQL devolve o erro 3730 ao tentar
+-- apagar fact_order_item, porque fact_vat ainda tem uma FK para essa tabela.
+DROP TABLE IF EXISTS synthetic_error_log;
+DROP TABLE IF EXISTS fact_vat;
 DROP TABLE IF EXISTS fact_payment;
 DROP TABLE IF EXISTS fact_order_item;
 DROP TABLE IF EXISTS dim_order;
@@ -69,9 +81,11 @@ CREATE TABLE dim_customer (
     zip_code_prefix      VARCHAR(10) NULL,
     city                 VARCHAR(100) NULL,
     state                CHAR(2)      NULL,
+    country_code         CHAR(2)      NULL COMMENT 'País de referência UE; preenchido pela simulação de IVA',
     PRIMARY KEY (customer_id),
     KEY idx_dim_customer_unique (customer_unique_id),
-    KEY idx_dim_customer_state (state)
+    KEY idx_dim_customer_state (state),
+    KEY idx_dim_customer_country (country_code)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COLLATE = utf8mb4_unicode_ci

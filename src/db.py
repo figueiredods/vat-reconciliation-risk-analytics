@@ -151,8 +151,10 @@ def ensure_database(engine: Engine, config: Dict[str, str]) -> None:
 def split_sql_statements(sql: str) -> List[str]:
     """Divide um ficheiro SQL em instruções executáveis.
 
-    Remove comentários de linha (``--``) e separa por ``;``. O SQL deste
-    projeto não contém ``;`` dentro de literais, por isso a divisão é segura.
+    Remove comentários de linha (``--``) e separa por ``;``. A divisão é
+    sensível ao contexto: um ``;`` dentro de um literal (``'...'`` ou
+    ``"..."``) ou de um identificador entre crases (```...```) **não** separa
+    instruções. Isto evita partir, por exemplo, um ``COMMENT 'texto; aqui'``.
 
     Args:
         sql: Conteúdo do ficheiro.
@@ -160,14 +162,52 @@ def split_sql_statements(sql: str) -> List[str]:
     Returns:
         Lista de instruções não vazias.
     """
-    without_comments = "\n".join(
-        line for line in sql.splitlines() if not line.strip().startswith("--")
-    )
-    return [
-        statement.strip()
-        for statement in without_comments.split(";")
-        if statement.strip()
-    ]
+    statements: List[str] = []
+    current: List[str] = []
+    quote: str | None = None
+    index = 0
+    length = len(sql)
+
+    while index < length:
+        char = sql[index]
+
+        # Fora de literais, ``--`` inicia um comentário até ao fim da linha.
+        if quote is None and char == "-" and sql.startswith("--", index):
+            newline = sql.find("\n", index)
+            if newline == -1:
+                break
+            index = newline + 1
+            current.append("\n")
+            continue
+
+        if quote is None:
+            if char in ("'", '"', "`"):
+                quote = char
+                current.append(char)
+            elif char == ";":
+                statement = "".join(current).strip()
+                if statement:
+                    statements.append(statement)
+                current = []
+            else:
+                current.append(char)
+        else:
+            current.append(char)
+            # Aspas duplicadas dentro do mesmo literal representam um escape.
+            if char == quote:
+                if index + 1 < length and sql[index + 1] == quote:
+                    current.append(sql[index + 1])
+                    index += 1
+                else:
+                    quote = None
+
+        index += 1
+
+    trailing = "".join(current).strip()
+    if trailing:
+        statements.append(trailing)
+
+    return statements
 
 
 def execute_sql_file(

@@ -2,23 +2,30 @@
 -- Modelo de IVA sintético e view de exceções
 -- -----------------------------------------------------------------------------
 -- Este ficheiro cria as tabelas do simulador de IVA da UE e a view que compara
--- o IVA esperado com o IVA declarado.
+-- o IVA declarado com um IVA recalculado de forma independente.
 --
 -- IMPORTANTE: as taxas e as vendas são uma SIMULAÇÃO. O dataset Olist é
 -- brasileiro e real, mas os países da UE, as taxas e os erros injetados são
 -- sintéticos, aplicados apenas para fins de análise e deteção.
 --
--- Todas as tabelas têm ``is_synthetic = 1`` para nunca serem confundidas com
--- dados reais de produção.
+-- Princípio de não circularidade:
+--   * `fact_vat` guarda apenas o que seria observável numa declaração:
+--     order_id, order_item_id, gross_cents, declared_country_code,
+--     declared_vat_cents e is_synthetic.
+--   * O país verdadeiro e o IVA esperado ficam só em synthetic_error_log,
+--     para auditoria. A view NÃO usa essa tabela.
+--   * A view deriva o país de referência do cliente (dim_customer.country_code)
+--     e recalcula o IVA com a taxa oficial correspondente.
 --
--- Idempotência: a view e as tabelas são apagadas antes de serem recriadas,
--- pelo que o script pode correr repetidamente.
+-- Todas as tabelas têm ``is_synthetic = 1``.
+--
+-- Idempotência: a view e as tabelas são apagadas antes de serem recriadas.
 -- =============================================================================
 
--- A view de avaliação depende da view de exceções e da tabela de erros, por
--- isso é removida primeiro. A view de exceções depende de fact_vat e de
--- dim_vat_rate.
+-- As views dependem de fact_vat, synthetic_error_log e dim_vat_rate. Têm de
+-- ser removidas primeiro para evitar erros de dependência (MySQL 3730).
 DROP VIEW IF EXISTS v_detection_matrix;
+DROP VIEW IF EXISTS v_false_positive_rate;
 DROP VIEW IF EXISTS v_vat_exceptions;
 
 -- Remoção dos factos antes das dimensões (respeita as chaves estrangeiras).
@@ -47,7 +54,7 @@ CREATE TABLE dim_country (
 -- ``category_group`` distingue a taxa geral da reduzida. ``valid_from`` e
 -- ``source_url`` documentam a origem da taxa (Comissão Europeia - TEDB).
 -- A chave é composta por país e grupo de categoria; não há histórico de
--- versões nesta simulação, apenas a taxa em vigor.
+-- versões (SCD Type 2) nesta simulação, apenas a taxa em vigor.
 -- -----------------------------------------------------------------------------
 CREATE TABLE dim_vat_rate (
     country_code    CHAR(2)       NOT NULL,
@@ -65,47 +72,45 @@ CREATE TABLE dim_vat_rate (
   COMMENT = 'Taxas de IVA oficiais usadas na simulação (TEDB)';
 
 -- -----------------------------------------------------------------------------
--- Fato: IVA por linha de item
+-- Fato: declaração observável de IVA por linha de item
 -- Grão: (order_id, order_item_id), exatamente o grão de fact_order_item.
--- O valor bruto inclui IVA. ``expected_vat_cents`` é calculado com a taxa
--- correta; ``declared_vat_cents`` é o valor efetivamente declarado, que pode
--- conter um erro injetado.
 --
--- ``declaration_count`` permite representar uma declaração duplicada sem
--- duplicar a linha factual (o grão tem de permanecer único): 1 = normal,
--- 2 = o mesmo item foi declarado duas vezes.
+-- Só entram colunas observáveis. Não há `expected_vat_cents`, `rate`,
+-- `category_group`, `injected_error` nem `declaration_count`: isso tornaria a
+-- deteção circular. O país verdadeiro e o valor esperado ficam no log de
+-- auditoria (synthetic_error_log), que a view de deteção não consulta.
 --
--- ``injected_error`` guarda o rótulo do erro para auditoria e avaliação; não
--- deve ser usado pelo detetor, que só pode olhar para os valores observados.
+-- A declaração duplicada é representada pelo valor declarado a dobrar; o grão
+-- factual mantém-se único.
+--
+-- Todas as colunas order_id usam CHAR(32) ascii_bin, alinhadas com as FKs de
+-- fact_order_item e synthetic_error_log para evitar o erro MySQL 3780.
 -- -----------------------------------------------------------------------------
 CREATE TABLE fact_vat (
-    order_id            CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    order_item_id       INT           NOT NULL,
-    country_code        CHAR(2)       NOT NULL,
-    category_group      VARCHAR(20)   NOT NULL,
-    gross_cents         BIGINT        NOT NULL,
-    rate                DECIMAL(5,2)  NOT NULL,
-    expected_vat_cents  BIGINT        NOT NULL,
-    declared_vat_cents  BIGINT        NOT NULL,
-    declaration_count   INT           NOT NULL DEFAULT 1,
-    injected_error      VARCHAR(30)   NULL,
-    is_synthetic        TINYINT(1)    NOT NULL DEFAULT 1,
+    order_id                CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    order_item_id           INT           NOT NULL,
+    gross_cents             BIGINT        NOT NULL,
+    declared_country_code   CHAR(2)       NOT NULL,
+    declared_vat_cents      BIGINT        NOT NULL,
+    is_synthetic            TINYINT(1)    NOT NULL DEFAULT 1,
     PRIMARY KEY (order_id, order_item_id),
-    KEY idx_fact_vat_country (country_code),
-    KEY idx_fact_vat_error (injected_error),
+    KEY idx_fact_vat_country (declared_country_code),
     CONSTRAINT fk_fact_vat_order_item
         FOREIGN KEY (order_id, order_item_id)
         REFERENCES fact_order_item (order_id, order_item_id),
     CONSTRAINT fk_fact_vat_country
-        FOREIGN KEY (country_code) REFERENCES dim_country (country_code)
+        FOREIGN KEY (declared_country_code) REFERENCES dim_country (country_code)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COLLATE = utf8mb4_unicode_ci
-  COMMENT = 'IVA esperado vs declarado por linha de item (sintético)';
+  COMMENT = 'Declaração observável de IVA por linha de item (sintética)';
 
 -- -----------------------------------------------------------------------------
--- Registo de erros injetados
--- Uma linha por ocorrência. ``error_type`` usa os cinco tipos controlados:
+-- Registo de erros injetados (verdade de base para auditoria)
+-- Uma linha por ocorrência. ``true_country_code`` e ``expected_vat_cents``
+-- existem apenas aqui: a view de deteção não os usa.
+--
+-- ``error_type`` usa os cinco tipos controlados:
 -- wrong_country_rate, vat_omitted, rounding, duplicate_declaration e
 -- wrong_destination. ``detail`` explica o erro em linguagem legível.
 -- -----------------------------------------------------------------------------
@@ -115,6 +120,7 @@ CREATE TABLE synthetic_error_log (
     order_item_id        INT          NOT NULL,
     error_type           VARCHAR(30)  NOT NULL,
     detail               VARCHAR(255) NOT NULL,
+    true_country_code    CHAR(2)      NOT NULL,
     expected_vat_cents   BIGINT       NOT NULL,
     declared_vat_cents   BIGINT       NOT NULL,
     is_synthetic         TINYINT(1)   NOT NULL DEFAULT 1,
@@ -123,62 +129,101 @@ CREATE TABLE synthetic_error_log (
     KEY idx_error_type (error_type),
     CONSTRAINT fk_error_fact_vat
         FOREIGN KEY (order_id, order_item_id)
-        REFERENCES fact_vat (order_id, order_item_id)
+        REFERENCES fact_vat (order_id, order_item_id),
+    CONSTRAINT fk_error_true_country
+        FOREIGN KEY (true_country_code) REFERENCES dim_country (country_code)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COLLATE = utf8mb4_unicode_ci
   COMMENT = 'Verdade de base dos erros de IVA injetados na simulação';
 
 -- -----------------------------------------------------------------------------
--- View de exceções de IVA
+-- View de exceções de IVA (deteção independente)
 -- -----------------------------------------------------------------------------
--- ``vat_gap_cents`` = declarado - esperado (positivo = IVA a mais).
--- ``abs_gap`` = valor absoluto da diferença.
--- ``is_exception`` = 1 apenas quando |diferença| > 1 cêntimo. A tolerância de
--- 1 cêntimo absorve arredondamentos legítimos, mas deixa passar erros de 2
--- cêntimos ou mais.
+-- O IVA esperado é recalculado de forma cega:
+--   1. O país de referência vem de dim_customer.country_code, não do log de
+--      erros nem de fact_vat.
+--   2. O grupo de categoria vem do produto (livros -> reduced; resto -> general).
+--   3. A taxa oficial vem de dim_vat_rate para (país de referência, grupo).
+--   4. recalculated_vat_cents = ROUND(gross_cents * rate / (1 + rate)), com
+--      rate em decimal (23.00 / 100 = 0.23).
 --
--- ``exception_type`` dá prioridade à causa mais específica:
---   duplicate_declaration -> declaration_count > 1
---   vat_omitted           -> declarado a zero com esperado positivo
---   wrong_rate            -> taxa gravada não corresponde à taxa oficial do
---                            país/grupo registado (inclui taxa de outro país)
---   value_mismatch        -> qualquer outra diferença acima da tolerância
---   none                  -> dentro da tolerância
+-- Só depois se compara com declared_vat_cents. Assim a view não sabe qual foi
+-- o erro injetado e não pode "copiar" a resposta certa.
 --
--- Nota: um país de destino errado pode aparecer como value_mismatch, porque a
--- taxa gravada é coerente com o país errado; a view não conhece o país real.
+-- ``is_exception`` = 1 quando |gap| > 1 cêntimo. A tolerância absorve
+-- arredondamentos legítimos de 1 cêntimo.
 -- -----------------------------------------------------------------------------
 CREATE OR REPLACE VIEW v_vat_exceptions AS
+WITH base AS (
+    SELECT
+        f.order_id,
+        f.order_item_id,
+        f.gross_cents,
+        f.declared_country_code,
+        f.declared_vat_cents,
+        c.country_code AS reference_country_code,
+        CASE
+            WHEN LOWER(
+                CONCAT(
+                    COALESCE(p.category_name, ''),
+                    ' ',
+                    COALESCE(p.category_name_english, '')
+                )
+            ) REGEXP 'livro|book'
+                THEN 'reduced'
+            ELSE 'general'
+        END AS category_group
+    FROM fact_vat f
+    JOIN fact_order_item i
+        ON i.order_id = f.order_id
+       AND i.order_item_id = f.order_item_id
+    JOIN dim_customer c
+        ON c.customer_id = i.customer_id
+    LEFT JOIN dim_product p
+        ON p.product_id = i.product_id
+),
+calc AS (
+    SELECT
+        b.order_id,
+        b.order_item_id,
+        b.gross_cents,
+        b.declared_country_code,
+        b.reference_country_code,
+        b.category_group,
+        r.rate,
+        ROUND(
+            b.gross_cents * (r.rate / 100) / (1 + (r.rate / 100))
+        ) AS recalculated_vat_cents,
+        b.declared_vat_cents
+    FROM base b
+    LEFT JOIN dim_vat_rate r
+        ON r.country_code = b.reference_country_code
+       AND r.category_group = b.category_group
+)
 SELECT
-    f.order_id,
-    f.order_item_id,
-    f.country_code,
-    f.category_group,
-    f.gross_cents,
-    f.rate,
-    f.expected_vat_cents,
-    f.declared_vat_cents,
-    f.declaration_count,
-    f.injected_error,
-    (f.declared_vat_cents - f.expected_vat_cents) AS vat_gap_cents,
-    ABS(f.declared_vat_cents - f.expected_vat_cents) AS abs_gap,
+    order_id,
+    order_item_id,
+    gross_cents,
+    declared_country_code,
+    reference_country_code,
+    category_group,
+    rate,
+    recalculated_vat_cents,
+    declared_vat_cents,
+    (declared_vat_cents - recalculated_vat_cents) AS vat_gap_cents,
+    ABS(declared_vat_cents - recalculated_vat_cents) AS abs_gap,
     CASE
-        WHEN ABS(f.declared_vat_cents - f.expected_vat_cents) <= 1
+        WHEN ABS(declared_vat_cents - recalculated_vat_cents) <= 1
             THEN 'none'
-        WHEN f.declaration_count > 1
-            THEN 'duplicate_declaration'
-        WHEN f.declared_vat_cents = 0 AND f.expected_vat_cents > 0
+        WHEN declared_country_code <> reference_country_code
+            THEN 'wrong_destination'
+        WHEN declared_vat_cents = 0
             THEN 'vat_omitted'
-        WHEN r.rate IS NULL OR f.rate <> r.rate
-            THEN 'wrong_rate'
         ELSE 'value_mismatch'
     END AS exception_type,
     CASE
-        WHEN ABS(f.declared_vat_cents - f.expected_vat_cents) > 1 THEN 1
+        WHEN ABS(declared_vat_cents - recalculated_vat_cents) > 1 THEN 1
         ELSE 0
     END AS is_exception
-FROM fact_vat f
-LEFT JOIN dim_vat_rate r
-    ON r.country_code = f.country_code
-   AND r.category_group = f.category_group;
+FROM calc;
