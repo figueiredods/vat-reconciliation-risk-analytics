@@ -1,0 +1,63 @@
+// =============================================================================
+// _Measures — VAT Reconciliation & Risk Analytics
+// -----------------------------------------------------------------------------
+// Ficheiro pronto a copiar para a tabela `_Measures` do Power BI.
+// Contém exatamente as 8 medidas pedidas na auditoria.
+//
+// Pressupostos do modelo:
+//   * `dim_date` está marcada como tabela de datas no Power BI.
+//   * `dim_date[full_date]` é a coluna de data usada nas relações e no tempo.
+//   * `v_vat_exceptions[is_exception]` é 1/0 no MySQL; o Power BI importa-a
+//     como booleano (TRUE/FALSE) ou inteiro. A medida usa TRUE().
+//   * Os valores monetários estão em cêntimos no MySQL e são divididos por 100
+//     para serem apresentados em euros.
+//
+// Todas as medidas assumem o contexto de filtro atual do relatório. Não
+// substituem aconselhamento fiscal: a camada de IVA é sintética.
+// =============================================================================
+
+// IVA que seria devido com a taxa oficial correta, em euros.
+Expected VAT = SUM(fact_vat[expected_vat_cents]) / 100
+
+// IVA efetivamente declarado, incluindo os erros sintéticos injetados, em euros.
+Declared VAT = SUM(fact_vat[declared_vat_cents]) / 100
+
+// Diferença global: positivo significa IVA declarado a mais; negativo, a menos.
+VAT Gap = [Declared VAT] - [Expected VAT]
+
+// Número de pedidos com pelo menos uma linha assinalada como exceção.
+Exception Orders =
+CALCULATE(
+    DISTINCTCOUNT(v_vat_exceptions[order_id]),
+    v_vat_exceptions[is_exception] = TRUE()
+)
+
+// Proporção de pedidos com exceção face ao total de pedidos com itens.
+Exception Rate =
+DIVIDE(
+    [Exception Orders],
+    DISTINCTCOUNT(fact_order_item[order_id])
+)
+
+// Soma dos desvios absolutos das linhas em exceção, em euros.
+// É o valor em risco para priorização de revisão, não o valor líquido.
+Value at Risk =
+CALCULATE(
+    SUM(v_vat_exceptions[abs_gap]),
+    v_vat_exceptions[is_exception] = TRUE()
+) / 100
+
+// Variação da taxa de exceção face ao mês anterior.
+Exception Rate MoM =
+[Exception Rate]
+    - CALCULATE(
+        [Exception Rate],
+        DATEADD(dim_date[full_date], -1, MONTH)
+    )
+
+// Taxa de exceção acumulada desde o início do ano.
+Exception Rate YTD =
+CALCULATE(
+    [Exception Rate],
+    DATESYTD(dim_date[full_date])
+)
