@@ -7,8 +7,12 @@
 // Pressupostos do modelo:
 //   * `dim_date` está marcada como tabela de datas no Power BI.
 //   * `dim_date[full_date]` é a coluna de data usada nas relações e no tempo.
-//   * `v_vat_exceptions[is_exception]` é 1/0 no MySQL; o Power BI importa-a
-//     como booleano (TRUE/FALSE) ou inteiro. A medida usa TRUE().
+//   * O modelo publicado no Power BI Web consome a view `v_vat_exceptions`:
+//     as medidas de IVA leem essa view e não a tabela `fact_vat`.
+//   * `v_vat_exceptions[is_exception]` é 1/0 no MySQL e o Power BI importa-a
+//     como inteiro; por isso a medida compara com 1 e não com TRUE().
+//   * `v_vat_exceptions[recalculated_vat_cents]` é o IVA recalculado com a
+//     taxa oficial correta; `declared_vat_cents` é o IVA declarado.
 //   * Os valores monetários estão em cêntimos no MySQL e são divididos por 100
 //     para serem apresentados em euros.
 //
@@ -17,10 +21,10 @@
 // =============================================================================
 
 // IVA que seria devido com a taxa oficial correta, em euros.
-Expected VAT = SUM(fact_vat[expected_vat_cents]) / 100
+Expected VAT = SUM(v_vat_exceptions[recalculated_vat_cents]) / 100
 
 // IVA efetivamente declarado, incluindo os erros sintéticos injetados, em euros.
-Declared VAT = SUM(fact_vat[declared_vat_cents]) / 100
+Declared VAT = SUM(v_vat_exceptions[declared_vat_cents]) / 100
 
 // Diferença global: positivo significa IVA declarado a mais; negativo, a menos.
 VAT Gap = [Declared VAT] - [Expected VAT]
@@ -29,7 +33,7 @@ VAT Gap = [Declared VAT] - [Expected VAT]
 Exception Orders =
 CALCULATE(
     DISTINCTCOUNT(v_vat_exceptions[order_id]),
-    v_vat_exceptions[is_exception] = TRUE()
+    v_vat_exceptions[is_exception] = 1
 )
 
 // Proporção de pedidos com exceção face ao total de pedidos com itens.
@@ -44,7 +48,7 @@ DIVIDE(
 Value at Risk =
 CALCULATE(
     SUM(v_vat_exceptions[abs_gap]),
-    v_vat_exceptions[is_exception] = TRUE()
+    v_vat_exceptions[is_exception] = 1
 ) / 100
 
 // Variação da taxa de exceção face ao mês anterior.
