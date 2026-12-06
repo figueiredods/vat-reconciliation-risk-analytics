@@ -1,0 +1,9 @@
+country_code,category_group,rate,valid_from,source_url
+PT,general,23.00,2024-01-01,https://ec.europa.eu/taxation_customs/tedb/
+PT,reduced,6.00,2024-01-01,https://ec.europa.eu/taxation_customs/tedb/
+ES,general,21.00,2024-01-01,https://ec.europa.eu/taxation_customs/tedb/
+ES,reduced,4.00,2024-01-01,https://ec.europa.eu/taxation_customs/tedb/
+FR,general,20.00,2024-01-01,https://ec.europa.eu/taxation_customs/tedb/
+FR,reduced,5.50,2024-01-01,https://ec.europa.eu/taxation_customs/tedb/
+DE,general,19.00,2024-01-01,https://ec.europa.eu/taxation_customs/tedb/
+DE,reduced,7.00,2024-01-01,https://ec.europa.eu/taxation_customs/tedb/
