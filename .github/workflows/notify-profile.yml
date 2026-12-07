@@ -1,0 +1,18 @@
+name: Notify Profile README
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  notify-profile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enviar Disparo de Webhook para o Repositório de Perfil
+        run: |
+          curl -X POST \
+          -H "Accept: application/vnd.github.v3+json" \
+          -H "Authorization: token ${{ secrets.PROFILE_UPDATE_TOKEN }}" \
+          https://api.github.com/repos/figueiredods/figueiredods/dispatches \
+          -d '{ "event_type": "new_project_published", "client_payload": { "title": "VAT Reconciliation & Risk Analytics", "url": "https://github.com/figueiredods/vat-reconciliation-risk-analytics", "subtitle": "Automated EU Cross-Border VAT Audit Engine & Executive Dashboard", "tech": "Python (Decimal), MySQL 8+, Power BI Web, pytest, Makefile", "impact": "100% material recall, 0% false positives, 18 unit tests", "business": "Eliminates manual tax reconciliation overhead and flags compliance risks" } }'
