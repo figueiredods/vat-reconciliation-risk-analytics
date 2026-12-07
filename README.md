@@ -200,27 +200,41 @@ Tipos de exceção na view: `value_mismatch` (4 486), `vat_omitted` (1 134) e
 `value_mismatch`, porque o país declarado é o correto mas a taxa aplicada não;
 a view não usa o log de erros para os classificar.
 
-## 8. Dashboard Power BI
+## 8. Power BI Executive Dashboard
 
-O relatório tem quatro páginas:
+O relatório tem quatro páginas.
 
-1. **Resumo executivo** — Expected VAT, Declared VAT, VAT Gap, Value at Risk,
-   Exception Rate e evolução MoM/YTD.
-   [Ver captura](docs/img/01_resumo.png)
-2. **Reconciliação de pagamentos** — estados `ok`, `divergent`,
-   `missing_items` e `missing_payment`, Top divergências e pedidos
-   `canceled`/`unavailable`.
-   [Ver captura](docs/img/02_reconciliacao.png)
-3. **IVA e exceções** — exceções por país e categoria, tipos de exceção,
-   matriz de deteção e valor em risco.
-   [Ver captura](docs/img/03_iva_excecoes.png)
-4. **Qualidade e avaliação** — checks de qualidade, erros sintéticos detetados,
-   falsos positivos e limitações da simulação.
-   [Ver captura](docs/img/04_qualidade.png)
+### 8.1 Resumo executivo
+
+Expected VAT, Declared VAT, VAT Gap, Value at Risk, Exception Rate e evolução
+MoM/YTD.
+
+![Resumo executivo do dashboard Power BI](docs/img/01_resumo.png)
+
+### 8.2 Reconciliação de pagamentos
+
+Estados `ok`, `divergent`, `missing_items` e `missing_payment`, Top
+divergências e pedidos `canceled`/`unavailable`.
+
+![Reconciliação de pagamentos](docs/img/02_reconciliacao.png)
+
+### 8.3 IVA e exceções
+
+Exceções por país e categoria, tipos de exceção, matriz de deteção e valor em
+risco.
+
+![Exceções de IVA](docs/img/03_excecoes_iva.png)
+
+### 8.4 Qualidade e avaliação
+
+Checks de qualidade, erros sintéticos detetados, falsos positivos e limitações
+da simulação.
+
+![Qualidade e avaliação](docs/img/04_qualidade.png)
 
 As medidas DAX estão em [`powerbi/measures.dax`](powerbi/measures.dax), prontas
-a colar na tabela `_Measures`. As capturas devem ser colocadas em `docs/img/`
-com os nomes acima.
+a colar na tabela `_Measures`. As capturas estão em `docs/img/` com os nomes
+acima.
 
 ## 9. Como executar do zero
 
@@ -293,7 +307,6 @@ Exemplo de verificação matemática: `123,00 €` a `23%` produz `23,00 €` de
 - A tolerância de 1 cêntimo absorve arredondamentos legítimos; os casos
   dentro dessa tolerância são reportados à parte na matriz de avaliação e
   excluídos do recall efetivo.
-- As capturas do Power BI são placeholders até serem adicionadas a `docs/img/`.
 
 ## 12. Competências demonstradas por vaga
 
