@@ -1,326 +1,325 @@
 # VAT Reconciliation & Risk Analytics
 
-> ⚠️ **Aviso de dados sintéticos**
-> As taxas de IVA da UE, a atribuição de países e os erros de IVA deste projeto
-> são **simulação**. São aplicados sobre o dataset público real Olist para fins
-> de portefólio e demonstração analítica. **Não representam a realidade fiscal
-> das transações originais nem constituem aconselhamento fiscal.**
+> ⚠️ **Synthetic data notice**
+> The EU VAT rates, country assignment and VAT errors in this project are a
+> **simulation**. They are applied on top of the real public Olist dataset for
+> portfolio and analytical demonstration purposes. **They do not represent the
+> tax reality of the original transactions and are not tax advice.**
 
-## 1. Pergunta de negócio
+## 1. Business question
 
-Quais encomendas apresentam divergências de IVA ou de pagamento, qual é o valor
-em risco e como priorizar a revisão?
+Which orders show VAT or payment discrepancies, what is the value at risk, and
+how should the review be prioritised?
 
-O projeto responde com duas camadas separadas:
+The project answers with two separate layers:
 
-- **Reconciliação real de pagamentos** — compara o valor pago com o valor
-  faturado (`price + freight_value`) em cada pedido Olist.
-- **Simulação sintética de IVA UE** — atribui país, taxa oficial e erros
-  controlados a cada linha de item, permitindo medir a capacidade de deteção.
+- **Real payment reconciliation** — compares the amount paid with the amount
+  invoiced (`price + freight_value`) for each Olist order.
+- **Synthetic EU VAT simulation** — assigns a country, an official rate and
+  controlled errors to each item line, so detection capability can be measured.
 
-O resultado alimenta um dashboard Power BI com valor esperado, valor declarado,
-gap, valor em risco, taxa de exceção e evolução temporal.
+The output feeds a Power BI dashboard with expected value, declared value, gap,
+value at risk, exception rate and trend over time.
 
-## 2. Aviso de dados sintéticos
+## 2. Synthetic data notice
 
-Toda a camada de IVA é sintética:
+The whole VAT layer is synthetic:
 
-- Os países `PT`, `ES`, `FR` e `DE` são atribuídos aleatoriamente com seed fixa.
-- As taxas usadas são taxas oficiais de referência, mas a sua aplicação às
-  linhas Olist é uma simulação.
-- Os cinco tipos de erro são injetados de forma controlada.
-- Todas as tabelas sintéticas têm `is_synthetic = 1`.
+- The countries `PT`, `ES`, `FR` and `DE` are assigned randomly with a fixed seed.
+- The rates are official reference rates, but applying them to Olist lines is a
+  simulation.
+- The five error types are injected in a controlled way.
+- Every synthetic table has `is_synthetic = 1`.
 
-A camada de reconciliação de pagamentos usa os valores reais do dataset Olist.
-As duas camadas nunca devem ser somadas como se fossem a mesma realidade.
+The payment reconciliation layer uses the real values from the Olist dataset.
+The two layers must never be added together as if they described the same
+reality.
 
-## 3. Dataset e licença
+## 3. Dataset and licence
 
 - **Dataset:** Brazilian E-Commerce Public Dataset by Olist.
 - **Kaggle:** https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce
-- **Licença:** CC BY-NC-SA 4.0 —
+- **Licence:** CC BY-NC-SA 4.0 —
   https://creativecommons.org/licenses/by-nc-sa/4.0/
-- **Uso:** educacional e de portefólio, não comercial.
+- **Use:** educational and portfolio, non-commercial.
 
-Instruções:
+Instructions:
 
-1. Descarregar o dataset no Kaggle.
-2. Extrair todos os CSVs para `data/raw/`, incluindo
+1. Download the dataset from Kaggle.
+2. Extract all CSVs into `data/raw/`, including
    `product_category_name_translation.csv`.
-3. O ficheiro `data/vat_rates.csv` é uma referência versionada do projeto e não
-   faz parte do dataset original.
+3. `data/vat_rates.csv` is a versioned reference file of this project and is not
+   part of the original dataset.
 
-## 4. Fluxo da arquitetura
+## 4. Architecture flow
 
 ```text
 CSV (data/raw/)
    -> Pandas (load.py, validate.py, transform.py)
    -> MySQL 8+ (star schema + views)
-   -> Power BI (modelo, _Measures e 4 páginas)
+   -> Power BI (model, _Measures and 4 pages)
 ```
 
-Estrutura principal:
+Main structure:
 
 ```text
-data/raw/                 CSVs originais (ignorados pelo Git)
-data/vat_rates.csv        taxas de IVA de referência (versionado)
-src/load.py               leitura tipada dos CSVs
-src/validate.py           reconciliação em cêntimos inteiros
-src/transform.py          transformações puras para o star schema
-src/load_mysql.py         carga do star schema
-src/synthetic_vat.py      simulação de IVA e injeção de erros
-sql/01_schema.sql         DDL do star schema
-sql/02_views.sql          view de reconciliação de pagamentos
-sql/03_quality_checks.sql checks PASS/FAIL
-sql/04_vat_model.sql      modelo de IVA e v_vat_exceptions
-sql/05_detection_eval.sql matriz de deteção e falsos positivos
-powerbi/measures.dax      medidas DAX para _Measures
-docs/data_quality.md      relatório de qualidade gerado
-docs/img/                 capturas do dashboard
+data/raw/                 original CSVs (ignored by Git)
+data/vat_rates.csv        reference VAT rates (versioned)
+src/load.py               typed CSV reading
+src/validate.py           reconciliation in integer cents
+src/transform.py          pure transformations for the star schema
+src/load_mysql.py         star schema load
+src/synthetic_vat.py      VAT simulation and error injection
+sql/01_schema.sql         star schema DDL
+sql/02_views.sql          payment reconciliation view
+sql/03_quality_checks.sql PASS/FAIL checks
+sql/04_vat_model.sql      VAT model and v_vat_exceptions
+sql/05_detection_eval.sql detection matrix and false positives
+powerbi/measures.dax      DAX measures for _Measures
+docs/data_quality.md      generated quality report
+docs/img/                 dashboard screenshots
 ```
 
-## 5. Modelo de dados e grãos
+## 5. Data model and grains
 
-| Objeto | Tipo | Grão | Chave |
+| Object | Type | Grain | Key |
 |---|---|---|---|
-| `dim_date` | Dimensão | Um dia de calendário | `date_key` (YYYYMMDD) |
-| `dim_customer` | Dimensão | Um cliente | `customer_id` |
-| `dim_product` | Dimensão | Um produto | `product_id` |
-| `dim_order` | Dimensão | Um pedido | `order_id` |
-| `fact_order_item` | Fato | Uma linha de item | `order_id + order_item_id` |
-| `fact_payment` | Fato | Um pagamento | `order_id + payment_sequential` |
-| `dim_country` | Dimensão sintética | Um país | `country_code` |
-| `dim_vat_rate` | Dimensão sintética | Uma taxa por país/grupo | `country_code + category_group` |
-| `fact_vat` | Fato sintético | Uma linha de item | `order_id + order_item_id` |
-| `synthetic_error_log` | Registo sintético (auditoria) | Uma ocorrência de erro | `error_id` |
-| `v_order_reconciliation` | View | Um pedido | `order_id` |
-| `v_vat_exceptions` | View | Uma linha de item | `order_id + order_item_id` |
-| `v_detection_matrix` | View | Um tipo de erro | `injected_error` |
-| `v_false_positive_rate` | View | Uma linha agregada | — |
+| `dim_date` | Dimension | One calendar day | `date_key` (YYYYMMDD) |
+| `dim_customer` | Dimension | One customer | `customer_id` |
+| `dim_product` | Dimension | One product | `product_id` |
+| `dim_order` | Dimension | One order | `order_id` |
+| `fact_order_item` | Fact | One item line | `order_id + order_item_id` |
+| `fact_payment` | Fact | One payment | `order_id + payment_sequential` |
+| `dim_country` | Synthetic dimension | One country | `country_code` |
+| `dim_vat_rate` | Synthetic dimension | One rate per country/group | `country_code + category_group` |
+| `fact_vat` | Synthetic fact | One item line | `order_id + order_item_id` |
+| `synthetic_error_log` | Synthetic record (audit) | One error occurrence | `error_id` |
+| `v_order_reconciliation` | View | One order | `order_id` |
+| `v_vat_exceptions` | View | One item line | `order_id + order_item_id` |
+| `v_detection_matrix` | View | One error type | `injected_error` |
+| `v_false_positive_rate` | View | One aggregated row | — |
 
-As views de reconciliação e de IVA agregam os factos em CTEs separadas antes do
-`JOIN`, evitando fan-out quando um pedido tem vários itens e vários pagamentos.
+The reconciliation and VAT views aggregate the facts in separate CTEs before the
+`JOIN`, avoiding fan-out when an order has several items and several payments.
 
-**Separação observável vs. verdade de base.** `fact_vat` guarda apenas o que
-seria visível numa declaração: `order_id`, `order_item_id`, `gross_cents`,
-`declared_country_code`, `declared_vat_cents` e `is_synthetic`. O país
-verdadeiro (`true_country_code`) e o IVA esperado (`expected_vat_cents`) ficam
-exclusivamente em `synthetic_error_log`, para auditoria. A view
-`v_vat_exceptions` **não** consulta esse log: deriva o país de referência de
-`dim_customer.country_code` e recalcula o IVA com `dim_vat_rate`, o que evita
-um detetor circular.
+**Observable data vs. ground truth.** `fact_vat` keeps only what would be visible
+in a tax return: `order_id`, `order_item_id`, `gross_cents`,
+`declared_country_code`, `declared_vat_cents` and `is_synthetic`. The true
+country (`true_country_code`) and the expected VAT (`expected_vat_cents`) live
+only in `synthetic_error_log`, for audit. The `v_vat_exceptions` view does
+**not** query that log: it derives the reference country from
+`dim_customer.country_code` and recalculates VAT with `dim_vat_rate`, which
+avoids a circular detector.
 
-## 6. Pressupostos de IVA
+## 6. VAT assumptions
 
-| País | Taxa geral | Taxa reduzida | Validade | Fonte |
+| Country | Standard rate | Reduced rate | Valid from | Source |
 |---|---:|---:|---|---|
-| PT | 23,0% | 6,0% | 2024-01-01 | Comissão Europeia — TEDB |
-| ES | 21,0% | 4,0% | 2024-01-01 | Comissão Europeia — TEDB |
-| FR | 20,0% | 5,5% | 2024-01-01 | Comissão Europeia — TEDB |
-| DE | 19,0% | 7,0% | 2024-01-01 | Comissão Europeia — TEDB |
+| PT | 23.0% | 6.0% | 2024-01-01 | European Commission — TEDB |
+| ES | 21.0% | 4.0% | 2024-01-01 | European Commission — TEDB |
+| FR | 20.0% | 5.5% | 2024-01-01 | European Commission — TEDB |
+| DE | 19.0% | 7.0% | 2024-01-01 | European Commission — TEDB |
 
-Fonte: https://ec.europa.eu/taxation_customs/tedb/
+Source: https://ec.europa.eu/taxation_customs/tedb/
 
-Cálculo:
+Calculation:
 
 ```text
-gross = price + freight_value               # valor bruto com IVA incluído
-r     = taxa / 100                          # taxa decimal, ex.: 0,23
-vat   = round(gross * r / (1 + r), 2)       # IVA embutido, em cêntimos inteiros
+gross = price + freight_value               # gross amount, VAT included
+r     = rate / 100                          # decimal rate, e.g. 0.23
+vat   = round(gross * r / (1 + r), 2)       # embedded VAT, in integer cents
 net   = gross - vat
 ```
 
-A view de deteção recalcula o IVA de forma independente a partir de
-`dim_customer.country_code` e de `dim_vat_rate`, e compara o resultado com
-`declared_vat_cents`. Diferenças superiores a 1 cêntimo são exceção.
+The detection view recalculates VAT independently from
+`dim_customer.country_code` and `dim_vat_rate`, and compares the result with
+`declared_vat_cents`. Differences above 1 cent are exceptions.
 
-Simplificações e pressupostos fiscais:
+Simplifications and tax assumptions:
 
-- O frete é tratado como parte do valor bruto tributável, à mesma taxa dos bens.
-  Não há tratamento separado de transporte, isenções ou taxas distintas.
-- Os produtos das categorias de livros usam a taxa reduzida; os restantes usam
-  a taxa geral.
-- **Moeda:** os valores de `gross_cents` derivam de BRL (dataset Olist) e são
-  tratados diretamente como unidades monetárias sintéticas, **sem conversão
-  cambial**. Os montantes apresentados representam euros apenas por convenção
-  da simulação.
-- **Regime OSS:** aplicar a taxa do país de destino desde o 1.º euro pressupõe
-  adesão ao regime *One-Stop Shop* (OSS). O limiar comunitário de
-  10 000 €/ano em vendas à distância **não** é modelado.
-- **Temporalidade das taxas:** as taxas usadas estão vigentes em 2026 e são
-  aplicadas retroativamente a pedidos históricos de 2016–2018. Não existe
-  tabela histórica (SCD Type 2) em `dim_vat_rate`; `valid_from` documenta
-  apenas a data de referência da taxa.
-- As taxas são estáticas; não há histórico de alterações legislativas por país.
+- Freight is treated as part of the taxable gross amount, at the same rate as
+  the goods. There is no separate treatment of transport, exemptions or
+  different rates.
+- Products in book categories use the reduced rate; all others use the standard
+  rate.
+- **Currency:** `gross_cents` values derive from BRL (Olist dataset) and are
+  treated directly as synthetic monetary units, **with no currency conversion**.
+  Amounts are shown as euros only by convention of the simulation.
+- **OSS scheme:** applying the destination country rate from the first euro
+  assumes registration under the *One-Stop Shop* (OSS) scheme. The EU threshold
+  of €10,000 per year for distance sales is **not** modelled.
+- **Rate timing:** the rates used are in force in 2026 and are applied
+  retroactively to historical orders from 2016–2018. There is no history table
+  (SCD Type 2) in `dim_vat_rate`; `valid_from` only documents the reference date
+  of the rate.
+- Rates are static; there is no history of legislative changes per country.
 
-## 7. Resultados reais vs. sintéticos
+## 7. Real vs. synthetic results
 
-### Camada real — Olist
+### Real layer — Olist
 
-| Resultado | Valor |
+| Result | Value |
 |---|---:|
-| Pedidos reconciliados | 99 441 |
-| `ok` | 98 362 |
+| Orders reconciled | 99,441 |
+| `ok` | 98,362 |
 | `divergent` | **303** |
 | `missing_items` | 775 |
 | `missing_payment` | 1 |
-| Pedidos `canceled` ou `unavailable` | **1 234** (625 + 609) |
-| Soma absoluta das divergências de pagamento | 3 269,22 € |
+| `canceled` or `unavailable` orders | **1,234** (625 + 609) |
+| Absolute sum of payment discrepancies | €3,269.22 |
 
-### Camada sintética — IVA UE
+### Synthetic layer — EU VAT
 
-| Resultado | Valor |
+| Result | Value |
 |---|---:|
-| Linhas de item simuladas | 112 650 |
-| Erros de IVA injetados | **8 516** |
-| Exceções detetadas (materiais, > 1 cêntimo) | 6 763 |
-| Recall efetivo acima da tolerância | **100,00%** |
-| Casos de arredondamento dentro de 1 cêntimo (separados) | 1 753 |
-| Valor em risco (soma de `abs_gap`) | 48 366,00 € |
-| Falsos positivos | 0 / 104 134 |
+| Simulated item lines | 112,650 |
+| Injected VAT errors | **8,516** |
+| Exceptions detected (material, > 1 cent) | 6,763 |
+| Effective recall above tolerance | **100.00%** |
+| Rounding cases within 1 cent (reported separately) | 1,753 |
+| Value at risk (sum of `abs_gap`) | €48,366.00 |
+| False positives | 0 / 104,134 |
 
-Matriz de deteção por tipo de erro (tolerância de 1 cêntimo separada):
+Detection matrix per error type (1-cent tolerance shown separately):
 
-| Erro injetado | Injetados | Dentro de 1 cêntimo | Materiais | Detetados (materiais) | Recall efetivo |
+| Injected error | Injected | Within 1 cent | Material | Detected (material) | Effective recall |
 |---|---:|---:|---:|---:|---:|
-| `duplicate_declaration` | 536 | 0 | 536 | 536 | 100,00% |
-| `rounding` | 3 456 | 1 753 | 1 703 | 1 703 | 100,00% |
-| `vat_omitted` | 1 134 | 0 | 1 134 | 1 134 | 100,00% |
-| `wrong_country_rate` | 2 247 | 0 | 2 247 | 2 247 | 100,00% |
-| `wrong_destination` | 1 143 | 0 | 1 143 | 1 143 | 100,00% |
-| **Total** | **8 516** | **1 753** | **6 763** | **6 763** | **100,00%** |
+| `duplicate_declaration` | 536 | 0 | 536 | 536 | 100.00% |
+| `rounding` | 3,456 | 1,753 | 1,703 | 1,703 | 100.00% |
+| `vat_omitted` | 1,134 | 0 | 1,134 | 1,134 | 100.00% |
+| `wrong_country_rate` | 2,247 | 0 | 2,247 | 2,247 | 100.00% |
+| `wrong_destination` | 1,143 | 0 | 1,143 | 1,143 | 100.00% |
+| **Total** | **8,516** | **1,753** | **6,763** | **6,763** | **100.00%** |
 
-Os erros de `rounding` de ±1 cêntimo são contabilizados à parte
-(`within_tolerance_1c`) e excluídos do denominador do recall, porque a
-tolerância de 1 cêntimo os absorve por desenho. Todos os erros materiais
-(desvio acima de 1 cêntimo) são detetados.
+`rounding` errors of ±1 cent are counted separately (`within_tolerance_1c`) and
+excluded from the recall denominator, because the 1-cent tolerance absorbs them
+by design. Every material error (deviation above 1 cent) is detected.
 
-Tipos de exceção na view: `value_mismatch` (4 486), `vat_omitted` (1 134) e
-`wrong_destination` (1 143). Os erros de `wrong_country_rate` aparecem como
-`value_mismatch`, porque o país declarado é o correto mas a taxa aplicada não;
-a view não usa o log de erros para os classificar.
+Exception types in the view: `value_mismatch` (4,486), `vat_omitted` (1,134) and
+`wrong_destination` (1,143). `wrong_country_rate` errors show up as
+`value_mismatch`, because the declared country is correct but the applied rate
+is not; the view does not use the error log to classify them.
 
 ## 8. Power BI Executive Dashboard
 
-O relatório tem quatro páginas.
+The report has four pages.
 
-### 8.1 Resumo executivo
+### 8.1 Executive summary
 
-Expected VAT, Declared VAT, VAT Gap, Value at Risk, Exception Rate e evolução
-MoM/YTD.
+Expected VAT, Declared VAT, VAT Gap, Value at Risk, Exception Rate and MoM/YTD
+trend.
 
-![Resumo executivo do dashboard Power BI](docs/img/01_resumo.png)
+![Power BI dashboard executive summary](docs/img/01_resumo.png)
 
-### 8.2 Reconciliação de pagamentos
+### 8.2 Payment reconciliation
 
-Estados `ok`, `divergent`, `missing_items` e `missing_payment`, Top
-divergências e pedidos `canceled`/`unavailable`.
+`ok`, `divergent`, `missing_items` and `missing_payment` statuses, top
+discrepancies and `canceled`/`unavailable` orders.
 
-![Reconciliação de pagamentos](docs/img/02_reconciliacao.png)
+![Payment reconciliation](docs/img/02_reconciliacao.png)
 
-### 8.3 IVA e exceções
+### 8.3 VAT and exceptions
 
-Exceções por país e categoria, tipos de exceção, matriz de deteção e valor em
-risco.
+Exceptions by country and category, exception types, detection matrix and value
+at risk.
 
-![Exceções de IVA](docs/img/03_excecoes_iva.png)
+![VAT exceptions](docs/img/03_excecoes_iva.png)
 
-### 8.4 Qualidade e avaliação
+### 8.4 Quality and evaluation
 
-Checks de qualidade, erros sintéticos detetados, falsos positivos e limitações
-da simulação.
+Quality checks, synthetic errors detected, false positives and limitations of
+the simulation.
 
-![Qualidade e avaliação](docs/img/04_qualidade.png)
+![Quality and evaluation](docs/img/04_qualidade.png)
 
-As medidas DAX estão em [`powerbi/measures.dax`](powerbi/measures.dax), prontas
-a colar na tabela `_Measures`. As capturas estão em `docs/img/` com os nomes
-acima.
+The DAX measures are in [`powerbi/measures.dax`](powerbi/measures.dax), ready to
+paste into the `_Measures` table. The screenshots are in `docs/img/` under the
+names above.
 
-## 9. Como executar do zero
+## 9. Running from scratch
 
-Requisitos:
+Requirements:
 
 - Python 3.10+
-- MySQL 8+ (necessário para as CTEs `WITH` usadas nas views)
-- CSVs do Olist em `data/raw/`
+- MySQL 8+ (needed for the `WITH` CTEs used in the views)
+- Olist CSVs in `data/raw/`
 
-Cinco comandos:
+Five commands:
 
 ```bash
-# 1. Ambiente e dependências
+# 1. Environment and dependencies
 python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
 
-# 2. Credenciais (editar DB_PASSWORD no .env)
+# 2. Credentials (edit DB_PASSWORD in .env)
 cp .env.example .env
 
-# 3. Validar CSVs e gerar docs/data_quality.md
+# 3. Validate the CSVs and generate docs/data_quality.md
 python3 src/load_validate.py
 
-# 4. Carregar o star schema e simular IVA
+# 4. Load the star schema and simulate VAT
 python3 src/load_mysql.py && python3 src/synthetic_vat.py --seed 42
 
-# 5. Testar
+# 5. Test
 pytest -v
 ```
 
-Alternativa automatizada:
+Automated alternative:
 
 ```bash
 make install
-cp .env.example .env   # editar DB_PASSWORD
+cp .env.example .env   # edit DB_PASSWORD
 make all               # validate -> load-db -> vat-sim -> test
 ```
 
-Também é possível passar a password diretamente:
+The password can also be passed directly:
 
 ```bash
 DB_PASSWORD='...' make all
 ```
 
-## 10. Testes automatizados
+## 10. Automated tests
 
-`pytest` corre **18 testes**:
+`pytest` runs **18 tests**:
 
-| Ficheiro | Testes | Cobertura |
+| File | Tests | Coverage |
 |---|---:|---|
-| `tests/test_reconciliation.py` | 11 | tolerância em cêntimos, status, ausências, múltiplos pagamentos, subpagamento, Top 10, nulos, duplicados e órfãos |
-| `tests/test_load_mysql.py` | 3 | preservação de linhas no merge m:1, `Decimal` exato e `split_sql_statements` (incluindo `;` dentro de literais) |
-| `tests/test_synthetic_vat.py` | 4 | determinismo da seed 42, taxas de erro ±0,5 pp, matemática exata e preservação de linhas sem colunas da verdade de base |
+| `tests/test_reconciliation.py` | 11 | tolerance in cents, status, missing records, multiple payments, underpayment, Top 10, nulls, duplicates and orphans |
+| `tests/test_load_mysql.py` | 3 | row preservation in the m:1 merge, exact `Decimal` and `split_sql_statements` (including `;` inside literals) |
+| `tests/test_synthetic_vat.py` | 4 | determinism of seed 42, error rates within ±0.5 pp, exact arithmetic and row preservation without ground-truth columns |
 
-Exemplo de verificação matemática: `123,00 €` a `23%` produz `23,00 €` de IVA e
-`100,00 €` líquidos.
+Example of the arithmetic check: `€123.00` at `23%` yields `€23.00` of VAT and
+`€100.00` net.
 
-## 11. Limitações
+## 11. Limitations
 
-- **Não constitui aconselhamento fiscal.** É um exercício técnico com dados
-  sintéticos.
-- Não modela **B2B**, *reverse charge*, isenções ou regimes especiais.
-- Não modela o limiar comunitário OSS de 10 000 €/ano: a taxa do país de
-  destino é aplicada desde o 1.º euro, o que pressupõe adesão ao OSS.
-- **Moeda:** `gross_cents` deriva de BRL e é tratado como unidade monetária
-  sintética, sem conversão cambial.
-- A base original é **brasileira**; países, endereços e taxas da UE são uma
-  adaptação sintética.
-- **Temporalidade:** taxas vigentes em 2026 aplicadas a pedidos de 2016–2018;
-  não há histórico de taxas (SCD Type 2) em `dim_vat_rate`.
-- O frete é simplificado como parte do valor bruto tributável à mesma taxa.
-- A tolerância de 1 cêntimo absorve arredondamentos legítimos; os casos
-  dentro dessa tolerância são reportados à parte na matriz de avaliação e
-  excluídos do recall efetivo.
+- **This is not tax advice.** It is a technical exercise with synthetic data.
+- It does not model **B2B**, *reverse charge*, exemptions or special schemes.
+- It does not model the EU OSS threshold of €10,000 per year: the destination
+  country rate is applied from the first euro, which assumes OSS registration.
+- **Currency:** `gross_cents` derives from BRL and is treated as a synthetic
+  monetary unit, with no currency conversion.
+- The source data is **Brazilian**; EU countries, addresses and rates are a
+  synthetic adaptation.
+- **Timing:** rates in force in 2026 applied to 2016–2018 orders; there is no
+  rate history (SCD Type 2) in `dim_vat_rate`.
+- Freight is simplified as part of the taxable gross amount at the same rate.
+- The 1-cent tolerance absorbs legitimate rounding; cases within that tolerance
+  are reported separately in the evaluation matrix and excluded from effective
+  recall.
 
-## 12. Competências demonstradas por vaga
+## 12. Skills demonstrated per role
 
-> Este projeto demonstra competências técnicas aplicadas a um domínio
-> simulado. Não alega experiência fiscal prévia nem substitui formação
-> específica em IVA.
+> This project demonstrates technical skills applied to a simulated domain. It
+> does not claim previous tax experience and does not replace specific VAT
+> training.
 
-| Vaga alvo | Competências demonstradas | Evidência no projeto |
+| Target role | Skills demonstrated | Evidence in the project |
 |---|---|---|
-| **Sovos** (tax technology) | lógica de determinação de IVA, reconciliação, deteção de exceções, SQL analítico, DAX, qualidade de dados | `src/synthetic_vat.py`, `sql/04_vat_model.sql`, `sql/05_detection_eval.sql`, `powerbi/measures.dax` |
-| **MC Sonae** (retail / finance analytics) | star schema, MySQL, Power BI, DAX, ETL em lotes, automação e reporting | `sql/01_schema.sql`, `sql/02_views.sql`, `src/load_mysql.py`, `Makefile` |
-| **Devoteam** (data & analytics consulting) | entrega end-to-end, testes automatizados, documentação, reprodutibilidade e comunicação de resultados | `tests/`, `README.md`, `Makefile`, `docs/data_quality.md` |
+| **Sovos** (tax technology) | VAT determination logic, reconciliation, exception detection, analytical SQL, DAX, data quality | `src/synthetic_vat.py`, `sql/04_vat_model.sql`, `sql/05_detection_eval.sql`, `powerbi/measures.dax` |
+| **MC Sonae** (retail / finance analytics) | star schema, MySQL, Power BI, DAX, batch ETL, automation and reporting | `sql/01_schema.sql`, `sql/02_views.sql`, `src/load_mysql.py`, `Makefile` |
+| **Devoteam** (data & analytics consulting) | end-to-end delivery, automated tests, documentation, reproducibility and communication of results | `tests/`, `README.md`, `Makefile`, `docs/data_quality.md` |
 
-## Relatório de qualidade
+## Quality report
 
-O relatório gerado pela validação está em
+The report generated by the validation step is in
 [`docs/data_quality.md`](docs/data_quality.md).
